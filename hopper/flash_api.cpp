@@ -5,6 +5,7 @@
 #include <Python.h>
 #include <torch/nn/functional/padding.h>
 #include <ATen/cuda/CUDAContextLight.h>
+#include <ATen/cuda/CUDAGraphsUtils.cuh>
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cutlass/numeric_types.h>
@@ -44,6 +45,24 @@ PyObject* PyInit__C(void)
 namespace {
 inline at::cuda::CUDAGuard make_cuda_guard_from_tensor(const at::Tensor& t) {
   return at::cuda::CUDAGuard(static_cast<c10::DeviceIndex>(t.get_device()));
+}
+
+// Internally-allocated workspace tensors (persistent-scheduler tile_count_semaphore, split-KV
+// out_accum/softmax_lse_accum, backward dQ/dK/dV semaphores) are locals of mha_fwd / mha_bwd and
+// are freed when those functions return. The PyTorch caching allocator records the free against
+// the stream that was current at *allocation* time, but the kernels that read / atomically
+// increment these buffers run on the launch `stream`. When two attention calls overlap on
+// different CUDA streams, the allocator can hand one call's just-freed workspace block to the
+// other call while the first call's kernel is still using it (e.g. atomicAdd on
+// tile_count_semaphore) -> cudaErrorIllegalAddress. record_stream against the launch stream makes
+// the allocator defer reuse until that stream's enqueued work completes, closing the race with no
+// synchronization. record_stream is illegal during CUDA-graph capture, where the graph-private
+// allocator already keeps captured allocations alive for the graph's lifetime, so we skip it then.
+inline void record_workspace_stream(const at::Tensor& t, at::cuda::CUDAStream stream) {
+  if (t.defined() &&
+      at::cuda::currentStreamCaptureStatusMayInitCtx() == at::cuda::CaptureStatus::None) {
+    t.record_stream(stream);
+  }
 }
 } // namespace
 
@@ -1167,6 +1186,11 @@ mha_fwd(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     if (total_q > 0 && (total_k + params.total_knew) > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_fwd(params, stream);
+        // Defer caching-allocator reuse of the transient workspace until the launch stream's
+        // kernels finish, so an overlapping mha_fwd on another stream can't recycle it mid-use.
+        record_workspace_stream(tile_count_semaphore, at::cuda::getCurrentCUDAStream());
+        record_workspace_stream(out_accum, at::cuda::getCurrentCUDAStream());
+        record_workspace_stream(softmax_lse_accum, at::cuda::getCurrentCUDAStream());
         if (params.num_splits > 1) {
             if (out_type == at::ScalarType::BFloat16) {
                 // Since we want output in BF16. Otherwise fwd_combine will output to FP16
@@ -1554,6 +1578,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> mha_bwd(
     if (total_q > 0 && total_k > 0 && num_heads_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_bwd(params, stream);
+        // Defer caching-allocator reuse of the transient dQ/dK/dV semaphores until the launch
+        // stream's kernels finish, so an overlapping mha_bwd on another stream can't recycle them.
+        record_workspace_stream(dq_semaphore, at::cuda::getCurrentCUDAStream());
+        record_workspace_stream(dk_semaphore, at::cuda::getCurrentCUDAStream());
+        record_workspace_stream(dv_semaphore, at::cuda::getCurrentCUDAStream());
     } else if (total_k > 0 && num_heads_k > 0) {
         // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
         dk.zero_();
